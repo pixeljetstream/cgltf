@@ -89,6 +89,7 @@ cgltf_size cgltf_write(const cgltf_options* options, char* buffer, cgltf_size si
 #define CGLTF_EXTENSION_FLAG_MATERIALS_DISPERSION (1 << 17)
 #define CGLTF_EXTENSION_FLAG_TEXTURE_WEBP          (1 << 18)
 #define CGLTF_EXTENSION_FLAG_MATERIALS_DIFFUSE_TRANSMISSION (1 << 19)
+#define CGLTF_EXTENSION_FLAG_MESH_OPACITY_MICROMAP (1 << 20)
 
 typedef struct {
 	char* buffer;
@@ -336,6 +337,25 @@ static void cgltf_write_floatarrayprop(cgltf_write_context* context, const char*
 	context->needs_comma = 1;
 }
 
+static void cgltf_write_sizearrayprop(cgltf_write_context* context, const char* label, const cgltf_size* vals, cgltf_size dim)
+{
+	cgltf_write_indent(context);
+	CGLTF_SPRINTF("\"%s\": [", label);
+	for (cgltf_size i = 0; i < dim; ++i)
+	{
+		if (i != 0)
+		{
+			CGLTF_SPRINTF(", %zu", vals[i]);
+		}
+		else
+		{
+			CGLTF_SPRINTF("%zu", vals[i]);
+		}
+	}
+	CGLTF_SPRINTF("]");
+	context->needs_comma = 1;
+}
+
 static bool cgltf_check_floatarray(const float* vals, int dim, float val) {
 	while (dim--)
 	{
@@ -355,6 +375,7 @@ static int cgltf_int_from_component_type(cgltf_component_type ctype)
 		case cgltf_component_type_r_8u: return 5121;
 		case cgltf_component_type_r_16: return 5122;
 		case cgltf_component_type_r_16u: return 5123;
+		case cgltf_component_type_r_32: return 5124;
 		case cgltf_component_type_r_32u: return 5125;
 		case cgltf_component_type_r_32f: return 5126;
 		default: return 0;
@@ -499,7 +520,7 @@ static void cgltf_write_primitive(cgltf_write_context* context, const cgltf_prim
 	}
 	cgltf_write_extras(context, &prim->extras);
 
-	if (prim->has_draco_mesh_compression || prim->mappings_count > 0)
+	if (prim->has_draco_mesh_compression || prim->mappings_count > 0 || prim->has_mesh_opacity_micromap)
 	{
 		cgltf_write_line(context, "\"extensions\": {");
 
@@ -542,6 +563,16 @@ static void cgltf_write_primitive(cgltf_write_context* context, const cgltf_prim
 				cgltf_write_line(context, "}");
 			}
 			cgltf_write_line(context, "]");
+			cgltf_write_line(context, "}");
+		}
+
+		if (prim->has_mesh_opacity_micromap)
+		{
+			context->extension_flags |= CGLTF_EXTENSION_FLAG_MESH_OPACITY_MICROMAP;
+			cgltf_write_line(context, "\"EXT_mesh_opacity_micromap\": {");
+			CGLTF_WRITE_IDXPROP("micromap", prim->mesh_opacity_micromap.micromap, context->data->opacity_micromaps);
+			CGLTF_WRITE_IDXPROP("micromapIndices", prim->mesh_opacity_micromap.micromap_indices, context->data->accessors);
+			cgltf_write_sizeprop(context, "micromapBaseTriangle", prim->mesh_opacity_micromap.micromap_base_triangle, 0);
 			cgltf_write_line(context, "}");
 		}
 
@@ -1201,6 +1232,20 @@ static void cgltf_write_variant(cgltf_write_context* context, const cgltf_materi
 	cgltf_write_line(context, "}");
 }
 
+static void cgltf_write_opacity_micromap(cgltf_write_context* context, const cgltf_opacity_micromap* micromap)
+{
+	context->extension_flags |= CGLTF_EXTENSION_FLAG_MESH_OPACITY_MICROMAP;
+
+	cgltf_write_line(context, "{");
+	CGLTF_WRITE_IDXPROP("data", micromap->data_buffer_view, context->data->buffer_views);
+	CGLTF_WRITE_IDXPROP("triangles", micromap->triangles_buffer_view, context->data->buffer_views);
+	cgltf_write_sizearrayprop(context, "usageCounts", micromap->usage_counts, micromap->usage_counts_count);
+	cgltf_write_sizearrayprop(context, "usageLevels", micromap->usage_levels, micromap->usage_levels_count);
+	cgltf_write_sizearrayprop(context, "usageFormats", micromap->usage_formats, micromap->usage_formats_count);
+	cgltf_write_extras(context, &micromap->extras);
+	cgltf_write_line(context, "}");
+}
+
 static void cgltf_write_glb(FILE* file, const void* json_buf, const cgltf_size json_size, const void* bin_buf, const cgltf_size bin_size)
 {
 	char header[GlbHeaderSize];
@@ -1328,6 +1373,9 @@ static void cgltf_write_extensions(cgltf_write_context* context, uint32_t extens
 	}
 	if (extension_flags & CGLTF_EXTENSION_FLAG_MATERIALS_DISPERSION) {
 		cgltf_write_stritem(context, "KHR_materials_dispersion");
+	}
+	if (extension_flags & CGLTF_EXTENSION_FLAG_MESH_OPACITY_MICROMAP) {
+		cgltf_write_stritem(context, "EXT_mesh_opacity_micromap");
 	}
 }
 
@@ -1485,7 +1533,7 @@ cgltf_size cgltf_write(const cgltf_options* options, char* buffer, cgltf_size si
 		cgltf_write_line(context, "]");
 	}
 
-	if (data->lights_count > 0 || data->variants_count > 0)
+	if (data->lights_count > 0 || data->variants_count > 0 || data->opacity_micromaps_count > 0)
 	{
 		cgltf_write_line(context, "\"extensions\": {");
 
@@ -1508,6 +1556,18 @@ cgltf_size cgltf_write(const cgltf_options* options, char* buffer, cgltf_size si
 			for (cgltf_size i = 0; i < data->variants_count; ++i)
 			{
 				cgltf_write_variant(context, data->variants + i);
+			}
+			cgltf_write_line(context, "]");
+			cgltf_write_line(context, "}");
+		}
+
+		if (data->opacity_micromaps_count > 0)
+		{
+			cgltf_write_line(context, "\"EXT_mesh_opacity_micromap\": {");
+			cgltf_write_line(context, "\"micromaps\": [");
+			for (cgltf_size i = 0; i < data->opacity_micromaps_count; ++i)
+			{
+				cgltf_write_opacity_micromap(context, data->opacity_micromaps + i);
 			}
 			cgltf_write_line(context, "]");
 			cgltf_write_line(context, "}");

@@ -184,6 +184,7 @@ typedef enum cgltf_component_type
 	cgltf_component_type_r_16u, /* UNSIGNED_SHORT */
 	cgltf_component_type_r_32u, /* UNSIGNED_INT */
 	cgltf_component_type_r_32f, /* FLOAT */
+	cgltf_component_type_r_32, /* INT, not valid in core glTF accessors, used by EXT_mesh_opacity_micromap */
     cgltf_component_type_max_enum
 } cgltf_component_type;
 
@@ -598,6 +599,24 @@ typedef struct cgltf_draco_mesh_compression {
 	cgltf_size attributes_count;
 } cgltf_draco_mesh_compression;
 
+typedef struct cgltf_opacity_micromap {
+	cgltf_buffer_view* data_buffer_view;
+	cgltf_buffer_view* triangles_buffer_view;
+	cgltf_size* usage_counts;
+	cgltf_size usage_counts_count;
+	cgltf_size* usage_levels;
+	cgltf_size usage_levels_count;
+	cgltf_size* usage_formats; /* 1 == two-state, 2 == four-state */
+	cgltf_size usage_formats_count;
+	cgltf_extras extras;
+} cgltf_opacity_micromap;
+
+typedef struct cgltf_mesh_opacity_micromap {
+	cgltf_opacity_micromap* micromap;
+	cgltf_accessor* micromap_indices; /* optional */
+	cgltf_size micromap_base_triangle;
+} cgltf_mesh_opacity_micromap;
+
 typedef struct cgltf_mesh_gpu_instancing {
 	cgltf_attribute* attributes;
 	cgltf_size attributes_count;
@@ -614,6 +633,8 @@ typedef struct cgltf_primitive {
 	cgltf_extras extras;
 	cgltf_bool has_draco_mesh_compression;
 	cgltf_draco_mesh_compression draco_mesh_compression;
+	cgltf_bool has_mesh_opacity_micromap;
+	cgltf_mesh_opacity_micromap mesh_opacity_micromap;
 	cgltf_material_mapping* mappings;
 	cgltf_size mappings_count;
 	cgltf_size extensions_count;
@@ -821,6 +842,9 @@ typedef struct cgltf_data
 
 	cgltf_material_variant* variants;
 	cgltf_size variants_count;
+
+	cgltf_opacity_micromap* opacity_micromaps;
+	cgltf_size opacity_micromaps_count;
 
 	cgltf_extras extras;
 
@@ -1725,6 +1749,24 @@ cgltf_result cgltf_validate(cgltf_data* data)
 			{
 				CGLTF_ASSERT_IF(data->meshes[i].primitives[j].mappings[k].variant >= data->variants_count, cgltf_result_invalid_gltf);
 			}
+
+			if (data->meshes[i].primitives[j].has_mesh_opacity_micromap)
+			{
+				cgltf_accessor* micromap_indices = data->meshes[i].primitives[j].mesh_opacity_micromap.micromap_indices;
+
+				CGLTF_ASSERT_IF(data->meshes[i].primitives[j].type != cgltf_primitive_type_triangles, cgltf_result_invalid_gltf);
+
+				CGLTF_ASSERT_IF(micromap_indices && micromap_indices->type != cgltf_type_scalar, cgltf_result_invalid_gltf);
+
+				CGLTF_ASSERT_IF(micromap_indices &&
+					micromap_indices->component_type != cgltf_component_type_r_8u &&
+					micromap_indices->component_type != cgltf_component_type_r_16u &&
+					micromap_indices->component_type != cgltf_component_type_r_32u &&
+					micromap_indices->component_type != cgltf_component_type_r_16 &&
+					micromap_indices->component_type != cgltf_component_type_r_32, cgltf_result_invalid_gltf);
+
+				CGLTF_ASSERT_IF(micromap_indices && micromap_indices->count != (indices ? indices->count : first->count) / 3, cgltf_result_invalid_gltf);
+			}
 		}
 	}
 
@@ -1800,6 +1842,31 @@ cgltf_result cgltf_validate(cgltf_data* data)
 	for (cgltf_size i = 0; i < data->variants_count; ++i)
 	{
 		CGLTF_ASSERT_IF(!data->variants[i].name, cgltf_result_invalid_gltf);
+	}
+
+	for (cgltf_size i = 0; i < data->opacity_micromaps_count; ++i)
+	{
+		cgltf_opacity_micromap* micromap = &data->opacity_micromaps[i];
+
+		CGLTF_ASSERT_IF(micromap->usage_counts_count == 0 ||
+						micromap->usage_counts_count != micromap->usage_levels_count ||
+						micromap->usage_counts_count != micromap->usage_formats_count, cgltf_result_invalid_gltf);
+
+		cgltf_size micromap_triangles_count = 0;
+
+		for (cgltf_size j = 0; j < micromap->usage_counts_count; ++j)
+		{
+			CGLTF_ASSERT_IF(micromap->usage_counts[j] < 1, cgltf_result_invalid_gltf);
+			CGLTF_ASSERT_IF(micromap->usage_formats[j] != 1 && micromap->usage_formats[j] != 2, cgltf_result_invalid_gltf);
+
+			micromap_triangles_count += micromap->usage_counts[j];
+		}
+
+		cgltf_size triangles_stride = micromap->triangles_buffer_view->stride ? micromap->triangles_buffer_view->stride : 8;
+
+		CGLTF_ASSERT_IF(triangles_stride < 8 || triangles_stride % 4 != 0, cgltf_result_invalid_gltf);
+
+		CGLTF_ASSERT_IF(micromap->triangles_buffer_view->size < (micromap_triangles_count - 1) * triangles_stride + 8, cgltf_result_data_too_short);
 	}
 
 	return cgltf_result_success;
@@ -2112,6 +2179,17 @@ void cgltf_free(cgltf_data* data)
 
 	data->memory.free_func(data->memory.user_data, data->variants);
 
+	for (cgltf_size i = 0; i < data->opacity_micromaps_count; ++i)
+	{
+		data->memory.free_func(data->memory.user_data, data->opacity_micromaps[i].usage_counts);
+		data->memory.free_func(data->memory.user_data, data->opacity_micromaps[i].usage_levels);
+		data->memory.free_func(data->memory.user_data, data->opacity_micromaps[i].usage_formats);
+
+		cgltf_free_extras(data, &data->opacity_micromaps[i].extras);
+	}
+
+	data->memory.free_func(data->memory.user_data, data->opacity_micromaps);
+
 	cgltf_free_extensions(data, data->data_extensions, data->data_extensions_count);
 	cgltf_free_extras(data, &data->extras);
 
@@ -2224,6 +2302,8 @@ static cgltf_ssize cgltf_component_read_integer(const void* in, cgltf_component_
 			return *((const uint16_t*) in);
 		case cgltf_component_type_r_32u:
 			return *((const uint32_t*) in);
+		case cgltf_component_type_r_32:
+			return *((const int32_t*) in);
 		case cgltf_component_type_r_8:
 			return *((const int8_t*) in);
 		case cgltf_component_type_r_8u:
@@ -2503,6 +2583,9 @@ static cgltf_uint cgltf_component_read_uint(const void* in, cgltf_component_type
 
 		case cgltf_component_type_r_16u:
 			return *((const uint16_t*) in);
+
+		case cgltf_component_type_r_32:
+			return *((const int32_t*) in);
 
 		case cgltf_component_type_r_32u:
 			return *((const uint32_t*) in);
@@ -2916,6 +2999,23 @@ static int cgltf_parse_json_string_array(cgltf_options* options, jsmntok_t const
 	return i;
 }
 
+static int cgltf_parse_json_size_array(cgltf_options* options, jsmntok_t const* tokens, int i, const uint8_t* json_chunk, cgltf_size** out_array, cgltf_size* out_size)
+{
+	CGLTF_CHECK_TOKTYPE(tokens[i], JSMN_ARRAY);
+	i = cgltf_parse_json_array(options, tokens, i, json_chunk, sizeof(cgltf_size), (void**)out_array, out_size);
+	if (i < 0)
+	{
+		return i;
+	}
+
+	for (cgltf_size j = 0; j < *out_size; ++j)
+	{
+		(*out_array)[j] = cgltf_json_to_size(tokens + i, json_chunk);
+		++i;
+	}
+	return i;
+}
+
 static void cgltf_parse_attribute_type(const char* name, cgltf_attribute_type* out_type, int* out_index)
 {
 	if (*name == '_')
@@ -3300,6 +3400,49 @@ static int cgltf_parse_json_material_mappings(cgltf_options* options, jsmntok_t 
 	return i;
 }
 
+static int cgltf_parse_json_mesh_opacity_micromap(jsmntok_t const* tokens, int i, const uint8_t* json_chunk, cgltf_mesh_opacity_micromap* out_micromap)
+{
+	CGLTF_CHECK_TOKTYPE(tokens[i], JSMN_OBJECT);
+
+	int size = tokens[i].size;
+	++i;
+
+	for (int j = 0; j < size; ++j)
+	{
+		CGLTF_CHECK_KEY(tokens[i]);
+
+		if (cgltf_json_strcmp(tokens+i, json_chunk, "micromap") == 0)
+		{
+			++i;
+			out_micromap->micromap = CGLTF_PTRINDEX(cgltf_opacity_micromap, cgltf_json_to_int(tokens + i, json_chunk));
+			++i;
+		}
+		else if (cgltf_json_strcmp(tokens+i, json_chunk, "micromapIndices") == 0)
+		{
+			++i;
+			out_micromap->micromap_indices = CGLTF_PTRINDEX(cgltf_accessor, cgltf_json_to_int(tokens + i, json_chunk));
+			++i;
+		}
+		else if (cgltf_json_strcmp(tokens+i, json_chunk, "micromapBaseTriangle") == 0)
+		{
+			++i;
+			out_micromap->micromap_base_triangle = cgltf_json_to_size(tokens + i, json_chunk);
+			++i;
+		}
+		else
+		{
+			i = cgltf_skip_json(tokens, i+1);
+		}
+
+		if (i < 0)
+		{
+			return i;
+		}
+	}
+
+	return i;
+}
+
 static cgltf_primitive_type cgltf_json_to_primitive_type(jsmntok_t const* tok, const uint8_t* json_chunk)
 {
 	int type = cgltf_json_to_int(tok, json_chunk);
@@ -3413,6 +3556,11 @@ static int cgltf_parse_json_primitive(cgltf_options* options, jsmntok_t const* t
 				else if (cgltf_json_strcmp(tokens+i, json_chunk, "KHR_materials_variants") == 0)
 				{
 					i = cgltf_parse_json_material_mappings(options, tokens, i + 1, json_chunk, out_prim);
+				}
+				else if (cgltf_json_strcmp(tokens+i, json_chunk, "EXT_mesh_opacity_micromap") == 0)
+				{
+					out_prim->has_mesh_opacity_micromap = 1;
+					i = cgltf_parse_json_mesh_opacity_micromap(tokens, i + 1, json_chunk, &out_prim->mesh_opacity_micromap);
 				}
 				else
 				{
@@ -3568,6 +3716,8 @@ static cgltf_component_type cgltf_json_to_component_type(jsmntok_t const* tok, c
 		return cgltf_component_type_r_16;
 	case 5123:
 		return cgltf_component_type_r_16u;
+	case 5124:
+		return cgltf_component_type_r_32;
 	case 5125:
 		return cgltf_component_type_r_32u;
 	case 5126:
@@ -6304,6 +6454,78 @@ static int cgltf_parse_json_variants(cgltf_options* options, jsmntok_t const* to
 	return i;
 }
 
+static int cgltf_parse_json_opacity_micromap(cgltf_options* options, jsmntok_t const* tokens, int i, const uint8_t* json_chunk, cgltf_opacity_micromap* out_micromap)
+{
+	CGLTF_CHECK_TOKTYPE(tokens[i], JSMN_OBJECT);
+
+	int size = tokens[i].size;
+	++i;
+
+	for (int j = 0; j < size; ++j)
+	{
+		CGLTF_CHECK_KEY(tokens[i]);
+
+		if (cgltf_json_strcmp(tokens+i, json_chunk, "data") == 0)
+		{
+			++i;
+			out_micromap->data_buffer_view = CGLTF_PTRINDEX(cgltf_buffer_view, cgltf_json_to_int(tokens + i, json_chunk));
+			++i;
+		}
+		else if (cgltf_json_strcmp(tokens+i, json_chunk, "triangles") == 0)
+		{
+			++i;
+			out_micromap->triangles_buffer_view = CGLTF_PTRINDEX(cgltf_buffer_view, cgltf_json_to_int(tokens + i, json_chunk));
+			++i;
+		}
+		else if (cgltf_json_strcmp(tokens+i, json_chunk, "usageCounts") == 0)
+		{
+			i = cgltf_parse_json_size_array(options, tokens, i + 1, json_chunk, &out_micromap->usage_counts, &out_micromap->usage_counts_count);
+		}
+		else if (cgltf_json_strcmp(tokens+i, json_chunk, "usageLevels") == 0)
+		{
+			i = cgltf_parse_json_size_array(options, tokens, i + 1, json_chunk, &out_micromap->usage_levels, &out_micromap->usage_levels_count);
+		}
+		else if (cgltf_json_strcmp(tokens+i, json_chunk, "usageFormats") == 0)
+		{
+			i = cgltf_parse_json_size_array(options, tokens, i + 1, json_chunk, &out_micromap->usage_formats, &out_micromap->usage_formats_count);
+		}
+		else if (cgltf_json_strcmp(tokens + i, json_chunk, "extras") == 0)
+		{
+			i = cgltf_parse_json_extras(options, tokens, i + 1, json_chunk, &out_micromap->extras);
+		}
+		else
+		{
+			i = cgltf_skip_json(tokens, i+1);
+		}
+
+		if (i < 0)
+		{
+			return i;
+		}
+	}
+
+	return i;
+}
+
+static int cgltf_parse_json_opacity_micromaps(cgltf_options* options, jsmntok_t const* tokens, int i, const uint8_t* json_chunk, cgltf_data* out_data)
+{
+	i = cgltf_parse_json_array(options, tokens, i, json_chunk, sizeof(cgltf_opacity_micromap), (void**)&out_data->opacity_micromaps, &out_data->opacity_micromaps_count);
+	if (i < 0)
+	{
+		return i;
+	}
+
+	for (cgltf_size j = 0; j < out_data->opacity_micromaps_count; ++j)
+	{
+		i = cgltf_parse_json_opacity_micromap(options, tokens, i, json_chunk, &out_data->opacity_micromaps[j]);
+		if (i < 0)
+		{
+			return i;
+		}
+	}
+	return i;
+}
+
 static int cgltf_parse_json_asset(cgltf_options* options, jsmntok_t const* tokens, int i, const uint8_t* json_chunk, cgltf_asset* out_asset)
 {
 	CGLTF_CHECK_TOKTYPE(tokens[i], JSMN_OBJECT);
@@ -6389,6 +6611,7 @@ cgltf_size cgltf_component_size(cgltf_component_type component_type) {
 	case cgltf_component_type_r_16:
 	case cgltf_component_type_r_16u:
 		return 2;
+	case cgltf_component_type_r_32:
 	case cgltf_component_type_r_32u:
 	case cgltf_component_type_r_32f:
 		return 4;
@@ -6572,6 +6795,34 @@ static int cgltf_parse_json_root(cgltf_options* options, jsmntok_t const* tokens
 						}
 					}
 				}
+				else if (cgltf_json_strcmp(tokens+i, json_chunk, "EXT_mesh_opacity_micromap") == 0)
+				{
+					++i;
+
+					CGLTF_CHECK_TOKTYPE(tokens[i], JSMN_OBJECT);
+
+					int data_size = tokens[i].size;
+					++i;
+
+					for (int m = 0; m < data_size; ++m)
+					{
+						CGLTF_CHECK_KEY(tokens[i]);
+
+						if (cgltf_json_strcmp(tokens + i, json_chunk, "micromaps") == 0)
+						{
+							i = cgltf_parse_json_opacity_micromaps(options, tokens, i + 1, json_chunk, out_data);
+						}
+						else
+						{
+							i = cgltf_skip_json(tokens, i + 1);
+						}
+
+						if (i < 0)
+						{
+							return i;
+						}
+					}
+				}
 				else
 				{
 					i = cgltf_parse_json_unprocessed_extension(options, tokens, i, json_chunk, &(out_data->data_extensions[out_data->data_extensions_count++]));
@@ -6719,6 +6970,12 @@ static int cgltf_fixup_pointers(cgltf_data* data)
 			{
 				CGLTF_PTRFIXUP_REQ(data->meshes[i].primitives[j].mappings[k].material, data->materials, data->materials_count);
 			}
+
+			if (data->meshes[i].primitives[j].has_mesh_opacity_micromap)
+			{
+				CGLTF_PTRFIXUP_REQ(data->meshes[i].primitives[j].mesh_opacity_micromap.micromap, data->opacity_micromaps, data->opacity_micromaps_count);
+				CGLTF_PTRFIXUP(data->meshes[i].primitives[j].mesh_opacity_micromap.micromap_indices, data->accessors, data->accessors_count);
+			}
 		}
 	}
 
@@ -6799,6 +7056,12 @@ static int cgltf_fixup_pointers(cgltf_data* data)
 		{
 			CGLTF_PTRFIXUP_REQ(data->buffer_views[i].meshopt_compression.buffer, data->buffers, data->buffers_count);
 		}
+	}
+
+	for (cgltf_size i = 0; i < data->opacity_micromaps_count; ++i)
+	{
+		CGLTF_PTRFIXUP_REQ(data->opacity_micromaps[i].data_buffer_view, data->buffer_views, data->buffer_views_count);
+		CGLTF_PTRFIXUP_REQ(data->opacity_micromaps[i].triangles_buffer_view, data->buffer_views, data->buffer_views_count);
 	}
 
 	for (cgltf_size i = 0; i < data->skins_count; ++i)
